@@ -22,6 +22,7 @@ if errorlevel 1 (
     exit /b 1
 )
 
-python sql_coverage_finder.py --setup --config "%CFG%" --open
+rem -I：隔離模式，不從本資料夾或 PYTHONPATH 載入模組（避免被放入同名 .py 劫持）
+python -I sql_coverage_finder.py --setup --config "%CFG%" --open
 pause
 endlocal

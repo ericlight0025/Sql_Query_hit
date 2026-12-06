@@ -286,6 +286,71 @@ with tempfile.TemporaryDirectory() as tmp:
         keys = ["1", "b", "enter", "esc", "q", "q"]  # 選「..」Enter 會往上一層，不應改變清單
         drive(keys, brow_cfg)
         check(finder.load_config(brow_cfg)["folders"] == expect, "TUI 瀏覽器：往上一層、離開不會改動清單")
+        # 14. 安全性：異常檔名、具名管道、大檔、top 上限、搜尋時間上限、原子存檔、HTML CSP
+        check(finder.safe_text("a\x1b[31mb\nc\ud800d\x9be") == "a?[31mb?c�d?e", "安全：控制字元、ESC、C1、孤立代理字元都被替換")
+        weird = tmp / "weird"
+        weird.mkdir()
+        (weird / "esc\x1b[2Jname.sql").write_text("SELECT 帳號 FROM t", encoding="utf-8")
+        (weird / "new\nline.sql").write_text("SELECT 交易序號 FROM t", encoding="utf-8")
+        if os.name != "nt":
+            with open(os.path.join(os.fsencode(weird), b"bad\xff\xfe.sql"), "wb") as fh:
+                fh.write("SELECT 幣別 FROM t".encode("utf-8"))
+            os.mkfifo(weird / "pipe.sql")
+        big = weird / "big.sql"
+        big.write_text("SELECT 帳號 FROM t " + "x" * 5000, encoding="utf-8")
+        wcfg = tmp / "weird.toml"
+        wcfg.write_text(f"folders = ['{weird}']\nfields = ['帳號', '交易序號', '幣別']\nhtml = true\noutput_dir = '{tmp / 'wout'}'\n", encoding="utf-8")
+        real_limit = finder.MAX_FILE_BYTES
+        finder.MAX_FILE_BYTES = 1000
+        import signal
+        if hasattr(signal, "alarm"):
+            signal.alarm(20)  # 具名管道若讓程式卡住，20 秒後中止測試
+        out, err = io.StringIO(), io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = finder.main(["--config", str(wcfg)])
+        finally:
+            finder.MAX_FILE_BYTES = real_limit
+            if hasattr(signal, "alarm"):
+                signal.alarm(0)
+        text = out.getvalue()
+        result_txt = (tmp / "wout" / "result.txt").read_text(encoding="utf-8-sig")
+        html_txt = (tmp / "wout" / "report.html").read_text(encoding="utf-8")
+        check(rc == 0 and "\x1b" not in text and "\x1b" not in result_txt and "\x1b" not in html_txt,
+              "安全：檔名中的 ESC 序列不會輸出到終端機、result.txt、report.html")
+        check("new?line.sql" in result_txt, "安全：檔名中的換行被替換，不會打亂報告版面")
+        check("檔案過大" in result_txt, "安全：超過大小上限的檔案列為讀取失敗")
+        if os.name != "nt":
+            check("不是一般檔案" in result_txt, "安全：具名管道（FIFO）列為讀取失敗，不會卡住")
+            check("100% (3/3)" in result_txt, "安全：非 UTF-8 檔名的檔案照常比對，寫檔不會當掉")
+        check("Content-Security-Policy" in html_txt and "default-src 'none'" in html_txt, "安全：report.html 帶 CSP，不載入任何外部資源或腳本")
+        check("最多 100" in config_error("--config", str(wcfg), "--top", "101"), "安全：top 超過 100 時明確錯誤")
+
+        import random
+        rnd = random.Random(7)
+        hard = {}
+        for i in range(3000):
+            m = 0
+            for b in rnd.sample(range(60), rnd.randint(8, 12)):
+                m |= 1 << b
+            hard.setdefault(m, []).append(f"/p/{i}.sql")
+        real_time = finder.SEARCH_TIME_LIMIT
+        finder.SEARCH_TIME_LIMIT = 0.5
+        t0 = __import__("time").perf_counter()
+        try:
+            res = finder.search_best_combos(hard, 5, 5)
+        finally:
+            finder.SEARCH_TIME_LIMIT = real_time
+        took = __import__("time").perf_counter() - t0
+        check(not res.exhaustive and took < 3 and res.combos and "不保證為全域最佳" in finder.budget_note(res),
+              f"安全：搜尋超過時間上限即停止並標示不保證最佳（{took:.1f} 秒）")
+
+        before = set(os.listdir(tmp))
+        finder.atomic_write_text(tmp / "atomic.toml", "a = 1\n")
+        finder.atomic_write_text(tmp / "atomic.toml", "a = 2\n")
+        after = set(os.listdir(tmp)) - before
+        check(after == {"atomic.toml"} and (tmp / "atomic.toml").read_text(encoding="utf-8") == "a = 2\n",
+              "安全：設定檔以暫存檔＋取代的方式寫入，不留暫存檔")
     finally:
         os.chdir(old_cwd)
 

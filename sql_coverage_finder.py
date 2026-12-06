@@ -23,7 +23,9 @@ import math
 import os
 import re
 import shutil
+import stat
 import sys
+import tempfile
 import time
 import tomllib
 import unicodedata
@@ -43,8 +45,17 @@ CONFIG_FILE = "config.toml"
 # 例：P.ACCOUNT_NO 命中 ACCOUNT_NO；ACCOUNT_NO_OLD 不命中；舊交易序號、交易序號_舊 不命中 交易序號。
 WORD_CHAR = r"[\w$#]"
 
-# 搜尋預算：DFS 最多展開的節點數。超過即停止，並標示結果「不保證最佳」。
+# 搜尋預算：DFS 最多展開的節點數，以及最長搜尋秒數。任一個超過即停止，並標示結果「不保證最佳」。
+# 只限制節點數不夠：每個節點的工作量和檔案數成正比，欄位很多、每支命中很多時，
+# 500 萬個節點可能要跑上好幾分鐘，看起來像當掉。
 SEARCH_NODE_BUDGET = 5_000_000
+SEARCH_TIME_LIMIT = 30.0
+
+# 單一檔案大小上限：SQL 檔很少超過幾 MB；超過上限的檔案（例如誤放的大型 log）列為讀取失敗，避免吃光記憶體。
+MAX_FILE_BYTES = 100 * 1024 * 1024
+
+# 顯示前幾組結果的上限
+MAX_TOP = 100
 
 # 結果檔名（寫在執行時的目前目錄，每次覆寫）
 RESULT_FILE = "result.txt"
@@ -112,9 +123,53 @@ def _decode_nul_bytes(data: bytes) -> tuple[str, str]:
     )
 
 
+class NotRegularFileError(OSError):
+    """不是一般檔案（具名管道、裝置等），或檔案過大。訊息直接顯示在「讀取失敗」。"""
+
+
+def read_bytes_safely(path) -> bytes:
+    """
+    讀取一般檔案的全部內容（只讀一次）。
+    - 具名管道（FIFO）、裝置等「不是一般檔案」的項目不讀取：直接 open 會一直等待資料而卡住整個掃描。
+      POSIX 用 O_NONBLOCK 開啟，再用 fstat 確認是一般檔案，避免「檢查後才被換掉」的空檔。
+    - 超過 MAX_FILE_BYTES 的檔案不讀取，避免誤放的大型檔案吃光記憶體。
+    """
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise NotRegularFileError("不是一般檔案（例如具名管道或裝置），已略過")
+        if info.st_size > MAX_FILE_BYTES:
+            raise NotRegularFileError(
+                f"檔案過大（{info.st_size / 1048576:.0f} MB，上限 {MAX_FILE_BYTES // 1048576} MB），已略過")
+        chunks, total = [], 0
+        while True:
+            chunk = os.read(fd, 1 << 20)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_FILE_BYTES:  # 讀取期間檔案變大
+                raise NotRegularFileError(f"檔案過大（上限 {MAX_FILE_BYTES // 1048576} MB），已略過")
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
 def read_text_file(path: Path) -> str:
     """讀取檔案（只讀一次 bytes）並解碼成文字。"""
-    return decode_bytes(path.read_bytes())[0]
+    return decode_bytes(read_bytes_safely(path))[0]
+
+
+# 顯示用文字中要替換的字元：控制字元（含 ESC，可被用來操控終端機畫面）、DEL、C1 控制字元，
+# 以及無法編碼成 UTF-8 的「孤立代理字元」（Linux 的非 UTF-8 檔名、Windows 的異常檔名會產生，寫檔時會當掉）。
+_UNSAFE_DISPLAY = re.compile("[\x00-\x1f\x7f-\x9f\ud800-\udfff]")
+
+
+def safe_text(text) -> str:
+    """把檔名、路徑、欄位等外來文字轉成可安全顯示與寫檔的文字（不影響比對，只用在輸出）。"""
+    return _UNSAFE_DISPLAY.sub(lambda m: "\ufffd" if "\ud800" <= m.group() <= "\udfff" else "?", str(text))
 
 
 # ---------------------------------------------------------------------------
@@ -169,12 +224,28 @@ class FieldMatcher:
 # 掃描資料夾
 # ---------------------------------------------------------------------------
 
+_IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003  # Windows junction 的 reparse tag
+
+
+def _is_junction(path: str) -> bool:
+    """是否為 Windows 目錄連接（junction）。其他系統一律 False。OneDrive 等其他 reparse point 不受影響。"""
+    if os.name != "nt":
+        return False
+    try:
+        return getattr(os.lstat(path), "st_reparse_tag", 0) == _IO_REPARSE_TAG_MOUNT_POINT
+    except OSError:
+        return False
+
+
 def iter_sql_files(folder: Path, errors: list[tuple[str, str]], suffixes: set[str] = SCAN_SUFFIXES):
     """遞迴列出資料夾內的 .sql / .txt 檔案。無法進入的子目錄記錄錯誤後繼續。"""
     def on_error(exc: OSError):
         errors.append((str(exc.filename or folder), f"無法讀取目錄：{exc.strerror or exc}"))
 
-    for root, _dirs, files in os.walk(folder, onerror=on_error):
+    for root, dirs, files in os.walk(folder, onerror=on_error):
+        # os.walk 不會跟隨符號連結，但 Windows 的「目錄連接」（junction）不算符號連結，
+        # 遇到指回上層的 junction 會無限往下鑽。跟符號連結一樣不進入。
+        dirs[:] = [d for d in dirs if not _is_junction(os.path.join(root, d))]
         for name in files:
             if Path(name).suffix.lower() in suffixes:
                 yield Path(root) / name
@@ -209,6 +280,9 @@ def scan(folders: list[str], matcher: FieldMatcher, suffixes: set[str] = SCAN_SU
             seen_paths.add(key)
             try:
                 text = read_text_file(path)
+            except NotRegularFileError as exc:
+                errors.append((full_path, str(exc)))
+                continue
             except (OSError, UnicodeDecodeError) as exc:
                 errors.append((full_path, f"{type(exc).__name__}: {exc}"))
                 continue
@@ -240,9 +314,10 @@ def search_best_combos(groups: dict[int, list[str]], max_files: int, top: int) -
     - 排序鍵：(-覆蓋欄位數, 檔案數, 找到的順序)，即覆蓋率高優先，同覆蓋率時檔案數少優先。
     - 只保留「不冗餘」組合：組合中每支檔案都必須貢獻至少一個其他檔案沒有的欄位。
     - 分支定界：若某分支的覆蓋上界已不可能擠進前 N 名，就剪掉。
-    - 展開節點超過 SEARCH_NODE_BUDGET 時停止，並標示結果不保證最佳。
+    - 展開節點超過 SEARCH_NODE_BUDGET 或超過 SEARCH_TIME_LIMIT 秒時停止，並標示結果不保證最佳。
     """
     result = SearchResult()
+    deadline = time.perf_counter() + SEARCH_TIME_LIMIT
     # 依命中數由多到少排序，讓好的組合先被找到，剪枝更有效
     masks = sorted(groups, key=lambda m: (-m.bit_count(), min(groups[m])))
     count = len(masks)
@@ -298,6 +373,8 @@ def search_best_combos(groups: dict[int, list[str]], max_files: int, top: int) -
         result.nodes += 1
         if result.nodes > SEARCH_NODE_BUDGET:
             raise BudgetExceeded
+        if result.nodes & 0xFF == 0 and time.perf_counter() > deadline:
+            raise BudgetExceeded
         covered = cover.bit_count()
         if len(chosen) == k:
             if is_irredundant(chosen) and can_enter(covered, k):
@@ -339,7 +416,8 @@ def search_best_combos(groups: dict[int, list[str]], max_files: int, top: int) -
             chosen.pop()
 
     try:
-        for k in range(1, min(max_files, count) + 1):
+        # 不冗餘的組合每支檔案至少獨佔 1 個欄位，所以檔案數不可能超過可命中的欄位數
+        for k in range(1, min(max_files, count, max_cover) + 1):
             dfs(masks, [], 0, k)
             result.completed_levels = k
     except BudgetExceeded:
@@ -396,6 +474,13 @@ def percent(cover_count: int, total: int) -> str:
     return f"{cover_count * 100 // total}%" if cover_count < total else "100%"
 
 
+def budget_note(search: SearchResult) -> str:
+    done = (f"已完整搜尋 1～{search.completed_levels} 支檔案的組合" if search.completed_levels
+            else "連 1 支檔案的組合都還沒搜尋完")
+    return (f"搜尋因效能限制（{SEARCH_TIME_LIMIT:.0f} 秒或 {SEARCH_NODE_BUDGET:,} 個節點）提前結束（{done}），"
+            "以下結果不保證為全域最佳。")
+
+
 def build_report(fields, scanned, hits, groups, warnings, errors, search, max_files) -> str:
     total = len(fields)
     lines = []
@@ -420,8 +505,7 @@ def build_report(fields, scanned, hits, groups, warnings, errors, search, max_fi
 
         out("已找到完整覆蓋" if cover_count == total else f"未找到完整覆蓋（最多 {max_files} 支檔案）")
         if not search.exhaustive:
-            out(f"⚠ 搜尋因效能限制提前結束（已完整搜尋 1～{search.completed_levels} 支檔案的組合），"
-                f"以下結果不保證為全域最佳。")
+            out(f"⚠ {budget_note(search)}")
         out("")
         out(f"最佳覆蓋率 : {percent(cover_count, total)} ({cover_count}/{total})")
         out(f"所需檔案   : {len(best_combo)} 支")
@@ -575,7 +659,9 @@ def build_html(fields, scanned, hits, groups, warnings, errors, search, max_file
 
     status_pill = '<span class="pill">● 搜尋完成</span>' if search.exhaustive else '<span class="pill warn">● 搜尋提前結束</span>'
     o(f"""<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>SQL Coverage Finder 報告</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+<title>SQL Coverage Finder 報告</title>
 <style>{HTML_CSS}</style></head><body>
 <div class="top"><div class="brand"><span>&lt;/&gt;</span>SQL Coverage Finder</div><small>LOCAL SEARCH REPORT</small></div>
 <div class="wrap">
@@ -605,7 +691,7 @@ def build_html(fields, scanned, hits, groups, warnings, errors, search, max_file
 </div></div><div>{right}</div></div>""")
 
     if not search.exhaustive:
-        o(f'<div class="note">⚠ 搜尋因效能限制提前結束（已完整搜尋 1～{search.completed_levels} 支檔案的組合），以下結果不保證為全域最佳。</div>')
+        o(f'<div class="note">⚠ {_h(budget_note(search))}</div>')
     if errors:
         o(f'<div class="note">⚠ 有 {len(errors)} 支檔案無法讀取，未納入搜尋，可能影響結果。詳見「讀取失敗」。</div>')
 
@@ -696,7 +782,7 @@ def load_config(path: Path) -> dict:
     known = {"folders", "fields", "max_files", "top", "extensions", "output_dir", "html"}
     unknown = sorted(set(data) - known)
     if unknown:
-        print(f"⚠ 設定檔有不認得的項目，已忽略：{', '.join(unknown)}", file=sys.stderr)
+        print(f"⚠ 設定檔有不認得的項目，已忽略：{safe_text(', '.join(unknown))}", file=sys.stderr)
 
     def str_list(key):
         value = data.get(key)
@@ -738,6 +824,24 @@ def load_config(path: Path) -> dict:
 
 DEFAULTS = {"folders": [], "fields": [], "max_files": 5, "top": 5,
             "extensions": [".sql", ".txt"], "output_dir": ".", "html": False}
+
+
+def atomic_write_text(path: Path, text: str, encoding: str = "utf-8") -> None:
+    """
+    先寫到同資料夾的暫存檔，再一次換掉原檔：存到一半當機或磁碟滿時，原本的設定檔不會變成半個檔案。
+    """
+    path = Path(path)
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent.resolve()))
+    try:
+        with os.fdopen(fd, "w", encoding=encoding, newline="") as fh:
+            fh.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def toml_str(text: str) -> str:
@@ -814,7 +918,7 @@ def edit_list(title: str, items: list[str], is_folder: bool) -> list[str]:
             mark = ""
             if is_folder and not Path(item).is_dir():
                 mark = "   ⚠ 找不到這個資料夾"
-            print(f"  {i:>2}. {item}{mark}")
+            print(f"  {i:>2}. {safe_text(item)}{mark}")
         if not items:
             print("  （空的）")
         print("\n  a 新增   d 編號 刪除（例：d 3 或 d 2,5）   c 清空   Enter 返回")
@@ -837,7 +941,7 @@ def edit_list(title: str, items: list[str], is_folder: bool) -> list[str]:
                     if n and all(key != x.casefold() for x in items):
                         items.append(n)
                     elif n:
-                        print(f"    已存在，略過：{n}")
+                        print(f"    已存在，略過：{safe_text(n)}")
         elif low.startswith("d"):
             nums = set()
             for part in re.split(r"[,\s]+", cmd[1:].strip()):
@@ -854,14 +958,14 @@ def edit_list(title: str, items: list[str], is_folder: bool) -> list[str]:
             print("  看不懂這個指令。")
 
 
-def ask_int(title: str, current: int) -> int:
+def ask_int(title: str, current: int, maximum: int | None = None) -> int:
     while True:
         text = _ask(f"{title}（目前 {current}，Enter 不變）：").strip()
         if not text:
             return current
-        if text.isdigit() and int(text) >= 1:
+        if text.isdigit() and 1 <= int(text) <= (maximum or int(text)):
             return int(text)
-        print("  請輸入 ≥ 1 的整數。")
+        print(f"  請輸入 1～{maximum} 的整數。" if maximum else "  請輸入 ≥ 1 的整數。")
 
 
 def _load_setup_config(config_path: Path) -> tuple[dict, str]:
@@ -891,15 +995,15 @@ def setup_menu(config_path: Path) -> bool:
     while True:
         folders_ok = sum(Path(f).is_dir() for f in cfg["folders"])
         print("\n==========================================================")
-        print(f" SQL Coverage Finder 設定　{os.path.abspath(config_path)}")
+        print(f" SQL Coverage Finder 設定　{safe_text(os.path.abspath(config_path))}")
         print("==========================================================")
         print(f"  1. 掃描資料夾     {len(cfg['folders'])} 個"
               + (f"（{len(cfg['folders']) - folders_ok} 個找不到）" if folders_ok < len(cfg["folders"]) else ""))
         for f in cfg["folders"][:3]:
-            print(f"                    {f}")
+            print(f"                    {safe_text(f)}")
         if len(cfg["folders"]) > 3:
             print(f"                    …另 {len(cfg['folders']) - 3} 個")
-        preview = "、".join(cfg["fields"][:8]) + ("…" if len(cfg["fields"]) > 8 else "")
+        preview = safe_text("、".join(cfg["fields"][:8])) + ("…" if len(cfg["fields"]) > 8 else "")
         print(f"  2. 需求欄位       {len(cfg['fields'])} 個  {preview}")
         print(f"  3. 一組最多幾支   {cfg['max_files']}")
         print(f"  4. 顯示前幾組     {cfg['top']}")
@@ -916,7 +1020,7 @@ def setup_menu(config_path: Path) -> bool:
         elif cmd == "3":
             cfg["max_files"] = ask_int("一組最多幾支檔案", cfg["max_files"])
         elif cmd == "4":
-            cfg["top"] = ask_int("顯示前幾組結果", cfg["top"])
+            cfg["top"] = ask_int("顯示前幾組結果", cfg["top"], MAX_TOP)
         elif cmd == "5":
             text = _ask(f"副檔名，以空白或逗號分隔（目前 {' '.join(cfg['extensions'])}，Enter 不變）：").strip()
             exts = [("." + e.lstrip("*.")).lower() for e in re.split(r"[,\s，、]+", text) if e.lstrip("*.")]
@@ -940,12 +1044,12 @@ def setup_menu(config_path: Path) -> bool:
             text = render_config(cfg)
             try:
                 tomllib.loads(text)  # 存檔前自我檢查，確保寫出去的一定讀得回來
-                config_path.write_text(text, encoding="utf-8")
-            except (OSError, tomllib.TOMLDecodeError) as exc:
+                atomic_write_text(config_path, text)
+            except (OSError, UnicodeError, tomllib.TOMLDecodeError) as exc:
                 print(f"  ⚠ 存檔失敗：{exc}")
                 continue
             original = text
-            print(f"  已存檔：{os.path.abspath(config_path)}" + (f"（注意：{'、'.join(problems)}）" if problems else ""))
+            print(f"  已存檔：{safe_text(os.path.abspath(config_path))}" + (f"（注意：{'、'.join(problems)}）" if problems else ""))
             if cmd == "r":
                 return True
         elif cmd == "q":
@@ -973,26 +1077,30 @@ C_BAD = "\x1b[38;5;203m"
 C_CURSOR = "\x1b[7m"
 
 
-def _enable_ansi() -> None:
-    """Windows 10 以上要先開啟「虛擬終端機處理」，ANSI 色碼才會生效。"""
+def _enable_ansi():
+    """
+    Windows 10 以上要先開啟「虛擬終端機處理」，ANSI 色碼才會生效。
+    回傳還原用的 (handle, 原本的模式)；非 Windows 回傳 None。開啟失敗時丟出 OSError（改用文字選單）。
+    不用 os.system("") 這種呼叫 cmd 的舊技巧：不需要為了顏色啟動外部程式。
+    """
     if os.name != "nt":
-        return
-    try:
-        import ctypes
-        kernel32 = ctypes.windll.kernel32
-        handle = kernel32.GetStdHandle(-11)
-        mode = ctypes.c_uint32()
-        if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
-            kernel32.SetConsoleMode(handle, mode.value | 0x0004)
-    except Exception:
-        os.system("")  # 舊方法：呼叫一次 cmd 也會開啟 ANSI
+        return None
+    import ctypes
+    kernel32 = ctypes.windll.kernel32
+    handle = kernel32.GetStdHandle(-11)
+    mode = ctypes.c_uint32()
+    if not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+        raise OSError("不是 Windows 主控台")
+    if not kernel32.SetConsoleMode(handle, mode.value | 0x0004):
+        raise OSError("這個主控台不支援 ANSI 色碼（需要 Windows 10 以上）")
+    return handle, mode.value
 
 
 class _TuiTerminal:
     """進入全螢幕（備用螢幕、隱藏游標、Unix 切到 cbreak）；離開時一定還原。"""
 
     def __enter__(self):
-        _enable_ansi()
+        self._console = _enable_ansi()
         self._old = None
         if os.name != "nt":
             import termios
@@ -1010,6 +1118,9 @@ class _TuiTerminal:
         if self._old is not None:
             import termios
             termios.tcsetattr(self._fd, termios.TCSADRAIN, self._old)
+        if self._console:
+            import ctypes
+            ctypes.windll.kernel32.SetConsoleMode(*self._console)
         return False
 
 
@@ -1039,6 +1150,9 @@ def read_key() -> str:
             return "tab"
         if ch == "\x03":
             raise KeyboardInterrupt
+        if "\ud800" <= ch <= "\udbff":  # 罕用字（BMP 以外）分兩次送來，合成一個字
+            low = msvcrt.getwch()
+            return (ch + low).encode("utf-16", "surrogatepass").decode("utf-16", "replace")
         return ch if ch >= " " else ""
 
     import select
@@ -1084,7 +1198,8 @@ def read_key() -> str:
 
 
 def fit_head(text: str, width: int) -> str:
-    """超過顯示寬度時保留開頭，結尾用 … 取代。"""
+    """超過顯示寬度時保留開頭，結尾用 … 取代。外來文字中的控制字元一律替換，避免操控終端機。"""
+    text = safe_text(text)
     if display_width(text) <= width:
         return text
     out, used = "", 0
@@ -1098,7 +1213,8 @@ def fit_head(text: str, width: int) -> str:
 
 
 def fit_tail(text: str, width: int) -> str:
-    """超過顯示寬度時保留結尾（路徑最後面最重要），開頭用 … 取代。"""
+    """超過顯示寬度時保留結尾（路徑最後面最重要），開頭用 … 取代。外來文字中的控制字元一律替換。"""
+    text = safe_text(text)
     if display_width(text) <= width:
         return text
     out, used = "", 0
@@ -1129,8 +1245,22 @@ class SetupTui:
         self.undo = None
         self.confirm = ""         # 需要「再按一次」確認的動作
         self.size = (80, 24)
+        self._dir_cache: dict[str, tuple[float, bool]] = {}
 
     # ---- 狀態 -------------------------------------------------------------
+    def is_dir(self, path: str) -> bool:
+        """資料夾是否存在。結果快取 10 秒：離線的網路磁碟機每次檢查可能要等好幾秒，不能每按一個鍵就查一次。"""
+        now = time.monotonic()
+        hit = self._dir_cache.get(path)
+        if hit and now - hit[0] < 10:
+            return hit[1]
+        try:
+            ok = Path(path).is_dir()
+        except (OSError, ValueError):
+            ok = False
+        self._dir_cache[path] = (now, ok)
+        return ok
+
     @property
     def dirty(self) -> bool:
         return render_config(self.cfg) != self.original
@@ -1142,8 +1272,8 @@ class SetupTui:
         text = render_config(self.cfg)
         try:
             tomllib.loads(text)  # 存檔前自我檢查，確保寫出去的一定讀得回來
-            self.path.write_text(text, encoding="utf-8")
-        except (OSError, tomllib.TOMLDecodeError) as exc:
+            atomic_write_text(self.path, text)
+        except (OSError, UnicodeError, tomllib.TOMLDecodeError) as exc:
             self.msg = f"存檔失敗：{exc}"
             return False
         self.original = text
@@ -1178,7 +1308,7 @@ class SetupTui:
         lines += body[:body_h] + [""] * max(0, body_h - len(body))
 
         if self.prompt_state:
-            label, buf, hint = self.prompt_state
+            label, buf, hint = self.prompt_state  # buf 交給 fit_tail，會先替換控制字元
             shown = fit_tail(buf, max(10, W - display_width(label) - 8))
             lines.append(f" {C_ACC}{label} >{C_RESET} {shown}{C_CURSOR} {C_RESET}")
             footer = hint
@@ -1203,7 +1333,7 @@ class SetupTui:
     def _row_value(self, i: int) -> str:
         cfg = self.cfg
         if i == 0:
-            missing = sum(not Path(f).is_dir() for f in cfg["folders"])
+            missing = sum(not self.is_dir(f) for f in cfg["folders"])
             return f"{len(cfg['folders'])} 個" + (f"（{missing} 個找不到）" if missing else "")
         if i == 1:
             return f"{len(cfg['fields'])} 個"
@@ -1237,7 +1367,7 @@ class SetupTui:
         out.append(C_DIM + " 資料夾" + C_RESET)
         folders = self.cfg["folders"]
         for f in folders[:4]:
-            ok = Path(f).is_dir()
+            ok = self.is_dir(f)
             out.append("   " + (fit_tail(f, W - 4) if ok else C_WARN + fit_tail(f + "  [!] 找不到", W - 4) + C_RESET))
         if len(folders) > 4:
             out.append(C_DIM + f"   …另 {len(folders) - 4} 個" + C_RESET)
@@ -1247,7 +1377,7 @@ class SetupTui:
         fields = self.cfg["fields"]
         row, rows = "  ", []
         for f in fields:
-            piece = " " + f + " "
+            piece = " " + fit_head(f, W - 6) + " "
             if display_width(row) + display_width(piece) + 1 > W and row.strip():
                 rows.append(row)
                 row = "  "
@@ -1280,7 +1410,7 @@ class SetupTui:
             sel = i == self.cur
             text = f" {'>' if sel else ' '} {i + 1:>3}. "
             item = items[i]
-            warn = self.screen == "folders" and not Path(item).is_dir()
+            warn = self.screen == "folders" and not self.is_dir(item)
             tail = "  [!] 找不到" if warn else ""
             shown = fit_tail(item, max(10, W - display_width(text) - display_width(tail) - 1)) + tail
             if sel:
@@ -1309,13 +1439,13 @@ class SetupTui:
             elif len(key) == 1 and key.isprintable():
                 buf += key
 
-    def ask_int(self, label: str, current: int) -> int:
+    def ask_int(self, label: str, current: int, maximum: int | None = None) -> int:
         text = self.prompt(label, str(current))
         if text is None or not text.strip():
             return current
-        if text.strip().isdigit() and int(text) >= 1:
+        if text.strip().isdigit() and 1 <= int(text) <= (maximum or int(text)):
             return int(text)
-        self.msg = "請輸入 ≥ 1 的整數"
+        self.msg = f"請輸入 1～{maximum} 的整數" if maximum else "請輸入 ≥ 1 的整數"
         return current
 
     def add_items(self) -> None:
@@ -1371,6 +1501,8 @@ class SetupTui:
             if self.cur in (2, 3):
                 name = "max_files" if self.cur == 2 else "top"
                 self.cfg[name] = max(1, self.cfg[name] + step)
+                if name == "top":
+                    self.cfg[name] = min(MAX_TOP, self.cfg[name])
             elif self.cur == 6:
                 self.cfg["html"] = not self.cfg["html"]
         elif key in ("enter", " "):
@@ -1406,7 +1538,7 @@ class SetupTui:
         elif i == 2:
             self.cfg["max_files"] = self.ask_int("一組最多幾支檔案", self.cfg["max_files"])
         elif i == 3:
-            self.cfg["top"] = self.ask_int("顯示前幾組結果", self.cfg["top"])
+            self.cfg["top"] = self.ask_int("顯示前幾組結果", self.cfg["top"], MAX_TOP)
         elif i == 4:
             text = self.prompt("副檔名（空白或逗號分隔）", " ".join(self.cfg["extensions"]))
             exts = [("." + e.lstrip("*.")).lower() for e in re.split(r"[,\s，、]+", text or "") if e.lstrip("*.")]
@@ -1429,7 +1561,7 @@ class SetupTui:
     # ---- 資料夾瀏覽器：用方向鍵逛磁碟，空白鍵加入，不用手打路徑 -----------------
     def start_browse(self) -> None:
         items = self.cfg["folders"]
-        start = next((f for f in reversed(items) if Path(f).is_dir()), "")
+        start = next((f for f in reversed(items) if self.is_dir(f)), "")
         self.browse_path = os.path.abspath(start or os.getcwd())
         self.screen = "browse"
         self._browse_reload()
@@ -1663,6 +1795,9 @@ def resolve_settings(args) -> dict:
     top = args.top if args.top is not None else (config.get("top") or 5)
     if max_files < 1 or top < 1:
         raise ConfigError("--max-files 與 --top 必須 ≥ 1")
+    if top > MAX_TOP:
+        # 上限避免誤打成很大的數字時，搜尋無法剪枝、報告動輒上百 MB
+        raise ConfigError(f"top 最多 {MAX_TOP}（目前 {top}）")
 
     extensions = config.get("extensions") or sorted(SCAN_SUFFIXES)
     # 接受 ".sql"、"sql"、"*.sql" 三種寫法
@@ -1700,13 +1835,13 @@ def main(argv=None) -> int:
     try:
         settings = resolve_settings(args)
     except ConfigError as exc:
-        print(f"錯誤：{exc}", file=sys.stderr)
+        print(f"錯誤：{safe_text(exc)}", file=sys.stderr)
         return 2
 
     folders, fields = settings["folders"], settings["fields"]
     max_files, top = settings["max_files"], settings["top"]
     if settings["config_path"]:
-        print(f"設定檔：{settings['config_path']}")
+        print(f"設定檔：{safe_text(settings['config_path'])}")
 
     started = time.perf_counter()
     matcher = FieldMatcher(fields)
@@ -1719,32 +1854,40 @@ def main(argv=None) -> int:
 
     search = search_best_combos(groups, max_files, top)
     elapsed = time.perf_counter() - started
-    report = build_report(fields, scanned, hits, groups, warnings, errors, search, max_files)
+
+    # 以下只用於顯示：檔名、路徑、欄位中的控制字元與異常字元先替換掉，
+    # 避免操控終端機畫面（ESC 序列）、打亂報告版面（換行），或寫檔時因無法編碼而當掉。
+    fields_d = [safe_text(f) for f in fields]
+    groups_d = {m: [safe_text(p) for p in ps] for m, ps in groups.items()}
+    warnings_d = [safe_text(w) for w in warnings]
+    errors_d = [(safe_text(p), safe_text(r)) for p, r in errors]
+    folders_d = [safe_text(f) for f in folders]
+    report = build_report(fields_d, scanned, hits, groups_d, warnings_d, errors_d, search, max_files)
     print(report, end="")
 
     out_dir = settings["output_dir"]
     try:
         out_dir.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
-        print(f"\n⚠ 無法建立輸出資料夾 {out_dir}：{exc}", file=sys.stderr)
+        print(f"\n⚠ 無法建立輸出資料夾 {safe_text(out_dir)}：{safe_text(exc)}", file=sys.stderr)
     result_path = out_dir / RESULT_FILE
     report_path = out_dir / REPORT_FILE
     try:
         # utf-8-sig：用記事本開啟中文也不會亂碼
-        result_path.write_text(report, encoding="utf-8-sig")
-        print(f"\n結果已寫入：{os.path.abspath(result_path)}")
+        result_path.write_text(report, encoding="utf-8-sig", errors="replace")
+        print(f"\n結果已寫入：{safe_text(os.path.abspath(result_path))}")
     except OSError as exc:
-        print(f"\n⚠ 無法寫入 {result_path}：{exc}", file=sys.stderr)
+        print(f"\n⚠ 無法寫入 {safe_text(result_path)}：{safe_text(exc)}", file=sys.stderr)
     if not settings["html"]:
         return 0
     try:
-        page = build_html(fields, scanned, hits, groups, warnings, errors, search, max_files, top, elapsed, folders)
-        report_path.write_text(page, encoding="utf-8")
-        print(f"HTML 報告：{os.path.abspath(report_path)}")
+        page = build_html(fields_d, scanned, hits, groups_d, warnings_d, errors_d, search, max_files, top, elapsed, folders_d)
+        report_path.write_text(page, encoding="utf-8", errors="replace")
+        print(f"HTML 報告：{safe_text(os.path.abspath(report_path))}")
         if settings["open_report"]:
             webbrowser.open(Path(os.path.abspath(report_path)).as_uri())
     except OSError as exc:
-        print(f"⚠ 無法寫入 {report_path}：{exc}", file=sys.stderr)
+        print(f"⚠ 無法寫入 {safe_text(report_path)}：{safe_text(exc)}", file=sys.stderr)
     return 0
 
 

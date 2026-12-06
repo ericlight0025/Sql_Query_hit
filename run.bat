@@ -27,12 +27,13 @@ if errorlevel 1 (
 
 if not exist "%CFG%" (
     echo 找不到設定檔 %CFG%，開啟設定選單建立一個 ...
-    python sql_coverage_finder.py --setup --config "%CFG%" --open
+    python -I sql_coverage_finder.py --setup --config "%CFG%" --open
     pause
     exit /b
 )
 
-python sql_coverage_finder.py --config "%CFG%" --open %2 %3 %4 %5 %6 %7 %8 %9
+rem -I：隔離模式，不從本資料夾或 PYTHONPATH 載入模組（資料夾放在共用磁碟時，避免被放入同名 .py 劫持）
+python -I sql_coverage_finder.py --config "%CFG%" --open %2 %3 %4 %5 %6 %7 %8 %9
 if errorlevel 1 echo [錯誤] 程式執行失敗，請檢查上面的訊息與 %CFG%。
 pause
 endlocal
