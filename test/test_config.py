@@ -175,6 +175,117 @@ with tempfile.TemporaryDirectory() as tmp:
         with contextlib.redirect_stderr(err):
             rc = finder.main(["--config", str(tmp / "nope.toml")])
         check(rc == 2 and "找不到設定檔" in err.getvalue(), "端對端：設定錯誤時 exit code 2 並顯示原因")
+        # 8. 編碼：沒有 BOM 的 UTF-16、含 NUL 的二進位檔
+        sql = "SELECT a.c1 AS 交易序號, ACCOUNT_NO FROM t a"
+        text, enc = finder.decode_bytes(sql.encode("utf-16-le"))
+        check(text == sql and enc == "utf-16-le", "無 BOM 的 UTF-16 LE 能正確解碼")
+        text, enc = finder.decode_bytes(sql.encode("utf-16-be"))
+        check(text == sql and enc == "utf-16-be", "無 BOM 的 UTF-16 BE 能正確解碼")
+        try:
+            finder.decode_bytes(b"SELECT\x00\x00\x00 x")
+            check(False, "含 NUL 的二進位檔應列為讀取失敗")
+        except UnicodeDecodeError:
+            check(True, "含 NUL 的二進位檔列為讀取失敗（不當成 0 命中）")
+
+        # 9. 副檔名寫成 *.sql 也可以
+        star = tmp / "star.toml"
+        star.write_text("folders = ['x']\nfields = ['A']\nextensions = ['*.SQL', 'txt']\n", encoding="utf-8")
+        check(settings_for("--config", str(star))["suffixes"] == {".sql", ".txt"}, "副檔名 *.SQL、txt 正規化為 .sql、.txt")
+
+        # 10. HTML 覆蓋率與文字報告一致（2/3 顯示 66%，不是四捨五入的 67%）
+        groups = {0b011: ["/a.sql"]}
+        res = finder.search_best_combos(groups, 5, 5)
+        page = finder.build_html(["A", "B", "C"], 1, {"/a.sql": 3}, groups, [], [], res, 5, 5, 0.1, ["/"])
+        check(">66%</text>" in page, "HTML 圓環覆蓋率與文字報告一致（66%）")
+
+        # 11. 互動式設定選單（--setup）：用模擬輸入建立設定檔，再讀回來
+        check(finder.toml_str(r"U:\Project\SQL") == r"'U:\Project\SQL'", "設定選單：Windows 路徑寫成單引號")
+        weird = ["it's", 'a"b\\c', "帳號"]
+        check(finder.tomllib.loads("x = " + finder.toml_list(weird))["x"] == weird, "設定選單：含引號的字串寫出後可讀回")
+        menu_cfg = tmp / "menu.toml"
+        keys = "\n".join([
+            "1", "a", str(data), "D:\\不存在\\SQL", "", "d 2", "",      # 資料夾：新增兩個、刪掉不存在的
+            "2", "a", "帳號, TXN_AMT、交易序號", "帳號", "幣別", "", "",  # 欄位：一行多個、重複略過
+            "3", "4", "4", "abc", "3", "5", "sql *.txt", "7",          # max_files=4、top=3、副檔名、html 切換
+            "s", "q", "",
+        ])
+        import builtins
+        feed = iter(keys.split("\n"))
+        real_input = builtins.input
+        builtins.input = lambda prompt="": next(feed)
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = finder.main(["--setup", "--config", str(menu_cfg)])
+        finally:
+            builtins.input = real_input
+        saved = finder.load_config(menu_cfg)
+        check(rc == 0 and saved["folders"] == [str(data)], "設定選單：資料夾新增／刪除後存檔")
+        check(saved["fields"] == ["帳號", "TXN_AMT", "交易序號", "幣別"], "設定選單：欄位一行多個、重複略過")
+        check(saved["max_files"] == 4 and saved["top"] == 3 and saved["extensions"] == [".sql", ".txt"] and saved["html"] is True,
+              "設定選單：max_files、top、副檔名、html 正確存檔")
+        # 「存檔並執行」：直接跑搜尋
+        feed = iter(["7", "r"])
+        builtins.input = lambda prompt="": next(feed)
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                rc = finder.main(["--setup", "--config", str(menu_cfg), "--output-dir", str(tmp / "o4")])
+        finally:
+            builtins.input = real_input
+        check(rc == 0 and "75% (3/4)" in out.getvalue() and (tmp / "o4/result.txt").is_file(), "設定選單：存檔並執行搜尋")
+        # 12. 全螢幕設定介面（TUI）：以模擬按鍵驅動
+        check(finder.fit_tail("/very/long/path/to/file.sql", 12) == "…to/file.sql" and finder.display_width(finder.fit_head("交易序號交易序號", 7)) <= 7,
+              "TUI：路徑保留結尾、中文依顯示寬度截斷")
+
+        def drive(keys, cfg_path):
+            seq = iter(keys)
+            real_key, real_term = finder.read_key, finder._TuiTerminal
+
+            class NoTerm:
+                def __enter__(self): return self
+                def __exit__(self, *a): return False
+            finder.read_key = lambda: next(seq)
+            finder._TuiTerminal = NoTerm
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    return finder.setup_tui(cfg_path)
+            finally:
+                finder.read_key, finder._TuiTerminal = real_key, real_term
+
+        tui_cfg = tmp / "tui.toml"
+        chars = lambda t: list(t)
+        keys = (["1", "a"] + chars(str(data)) + ["enter"] + chars("D:\\Work\\SQL") + ["enter", "esc",   # 資料夾新增兩個
+                 "down", "d", "u", "d", "esc",                                                          # 刪除、復原、再刪除
+                 "2", "a"] + chars("帳號,TXN_AMT、交易序號") + ["enter"] + chars("帳號") + ["enter", "esc", "esc",  # 欄位（重複略過）
+                 "down", "right", "right", "left",                                                      # max_files 5→6→7→6
+                 "4"] + ["backspace"] + chars("3") + ["enter",                                           # top 改成 3
+                 "5"] + ["backspace"] * 10 + chars("SQL txt") + ["enter",                                # 副檔名
+                 "7", "s", "q"])
+        result = drive(keys, tui_cfg)
+        saved = finder.load_config(tui_cfg)
+        check(result is False and saved["folders"] == ["D:\\Work\\SQL"], "TUI：新增、刪除、復原資料夾後存檔")
+        check(saved["fields"] == ["帳號", "TXN_AMT", "交易序號"], "TUI：欄位一行多個、重複略過")
+        check(saved["max_files"] == 6 and saved["top"] == 3 and saved["extensions"] == [".sql", ".txt"] and saved["html"] is True,
+              "TUI：左右鍵調整數字、輸入數字與副檔名、Enter 切換 HTML")
+        check(drive(["r", "q"], tmp / "empty_tui.toml") is False, "TUI：沒有資料夾／欄位時 r 被擋下，不會執行")
+        check(drive(["r"], tui_cfg) is True, "TUI：設定完整時 r 存檔並回傳要執行搜尋")
+        check(drive(["down", "down", "right", "q", "q"], tui_cfg) is False, "TUI：有未存檔修改時，第一次 q 要求確認，第二次才離開")
+        check(finder.load_config(tui_cfg)["max_files"] == 6, "TUI：未存檔離開不會改動設定檔")
+        # 13. TUI 資料夾瀏覽器：用方向鍵逛資料夾、空白鍵加入
+        brow = tmp / "brow"
+        for name in ("alpha", "beta", "gamma"):
+            (brow / name / "sub").mkdir(parents=True)
+        brow_cfg = tmp / "brow.toml"
+        brow_cfg.write_text(f"folders = ['{brow}']\nfields = ['A']\n", encoding="utf-8")
+        # 從現有資料夾 brow 開始：下移到 alpha 加入 → 進入 beta → 空白鍵加入 beta/sub → 上一層 → 回到 gamma 加入 → 重複加入不會重複
+        keys = ["1", "b", "down", " ", "down", "enter", "down", " ", "backspace", "down", " ", " ", "esc", "esc", "s", "q"]
+        drive(keys, brow_cfg)
+        got = finder.load_config(brow_cfg)["folders"]
+        expect = [str(brow), str(brow / "alpha"), str(brow / "beta" / "sub"), str(brow / "gamma")]
+        check(got == expect, f"TUI 瀏覽器：用方向鍵進入、返回並加入資料夾，重複加入不會重複（{len(got)} 個）")
+        keys = ["1", "b", "enter", "esc", "q", "q"]  # 選「..」Enter 會往上一層，不應改變清單
+        drive(keys, brow_cfg)
+        check(finder.load_config(brow_cfg)["folders"] == expect, "TUI 瀏覽器：往上一層、離開不會改動清單")
     finally:
         os.chdir(old_cwd)
 

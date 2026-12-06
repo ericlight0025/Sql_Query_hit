@@ -88,6 +88,8 @@ python sql_coverage_finder.py --config loan.toml --top 10 --html --open
 
 資料夾與欄位只從設定檔讀取，不提供 `--folders` / `--fields`。
 
+`--setup`：互動式設定介面。有 TTY 時用全螢幕彩色 TUI（只用標準函式庫：ANSI 跳脫碼＋Windows `msvcrt`／Unix `termios`，啟動時用 ctypes 開啟 Windows 的虛擬終端機處理；不用 curses；畫面不用框線字元，避免 CJK 終端機寬度錯位）：上下鍵移動、Enter 修改、左右鍵加減數字；資料夾／欄位清單支援 a 連續新增（可貼上多行）、Enter 編輯、d 刪除、u 復原、c 清空；r 存檔並執行、s 存檔、q 離開（有未存修改需確認）。資料夾清單按 b 進入資料夾瀏覽器（Enter 進入、Backspace 上一層、空白鍵加入反白資料夾並標示已加入、Windows 按 d 切換磁碟機，用 os.scandir，不需外部套件）。非 TTY 或初始化失敗時退回逐行 `input()` 文字選單，功能相同。讀入現有設定檔，用編號選單編輯資料夾、欄位（新增可整段貼上、刪除、清空）、max_files、top、副檔名、output_dir、html；`s` 存檔、`r` 存檔並執行搜尋、`q` 離開（有未存修改時確認）。存檔時重寫整個設定檔（標準註解、Windows 路徑用單引號），存檔前用 `tomllib` 自我檢查。另提供 `setup.bat`；`run.bat` 找不到設定檔時自動開啟選單。
+
 ### 2.2 `run.bat`
 
 Windows 一鍵執行：`chcp 65001`、切到 bat 所在資料夾、檢查 python 與設定檔是否存在，然後執行
@@ -120,7 +122,7 @@ pattern = re.compile(head + re.escape(field) + tail, re.IGNORECASE)
 | 需求欄位 | 文字 | 結果 |
 |---|---|---|
 | `ACCOUNT_NO` | `P.ACCOUNT_NO` | ✅ 命中 |
-| `ACCOUNT_NO` | `policy_no` | ✅ 命中（不分大小寫） |
+| `ACCOUNT_NO` | `account_no` | ✅ 命中（不分大小寫） |
 | `ACCOUNT_NO` | `ACCOUNT_NO_OLD`、`OLD_ACCOUNT_NO`、`ACCOUNT_NO2` | ❌ 不命中 |
 | `ACCOUNT_NO` | `帳戶ACCOUNT_NO`、`--取得ACCOUNT_NO資料` | ❌ 不命中（中文字是識別字的一部分） |
 | `交易序號` | `A.交易序號`、`AS 交易序號,`、`AS "交易序號"`、`[交易序號]`、`` `交易序號` ``、`'交易序號'`、`交易序號 = a.col` | ✅ 命中 |
@@ -148,6 +150,7 @@ pattern = re.compile(head + re.escape(field) + tail, re.IGNORECASE)
 支援 UTF-8、UTF-8 BOM、CP950（繁中 Windows ANSI）、UTF-16（含 BOM）。**順序很重要：**
 
 1. 開頭是 `FF FE` 或 `FE FF` → `utf-16`（SSMS 存成 Unicode 時常見）。
+1a. 含 NUL 位元組 → 嘗試沒有 BOM 的 UTF-16（依 0 位元組在奇數／偶數位置判斷 LE／BE）；仍失敗則列為讀取失敗。
 2. `utf-8-sig`（strict）：同時處理 UTF-8 與 UTF-8 BOM。要排在 CP950 前面。
 3. `cp950`（strict）。
 4. 全部失敗 → 記錄為**讀取失敗**（路徑＋錯誤原因），列在報告最後，**絕不能當成「欄位未命中」**。
