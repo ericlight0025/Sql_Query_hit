@@ -12,6 +12,7 @@ rem  進階用法：
 rem    run.bat                       → 使用 config.toml
 rem    run.bat bank.toml             → 使用指定的設定檔
 rem    run.bat config.toml --top 10  → 臨時覆蓋設定檔中的值
+rem  不想手動編輯 config.toml：雙擊 setup.bat 用選單設定。
 rem ==========================================================
 
 set "CFG=%~1"
@@ -25,9 +26,10 @@ if errorlevel 1 (
 )
 
 if not exist "%CFG%" (
-    echo [錯誤] 找不到設定檔 %CFG%
+    echo 找不到設定檔 %CFG%，開啟設定選單建立一個 ...
+    python sql_coverage_finder.py --setup --config "%CFG%" --open
     pause
-    exit /b 1
+    exit /b
 )
 
 python sql_coverage_finder.py --config "%CFG%" --open %2 %3 %4 %5 %6 %7 %8 %9

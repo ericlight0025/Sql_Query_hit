@@ -16,7 +16,8 @@
 ## 快速開始
 
 1. 下載或 clone 這個專案。
-2. 用記事本打開 **`config.toml`**，填入資料夾與欄位：
+2. **雙擊 `setup.bat`** 開啟設定介面，用方向鍵與 Enter 新增資料夾與欄位（可整段貼上），按 `s` 存檔、按 `r` 存檔並直接執行。
+   也可以用記事本直接編輯 **`config.toml`**：
 
    ```toml
    # 要掃描的資料夾（含子目錄）。Windows 路徑請用「單引號」
@@ -40,6 +41,31 @@
    ```
 
 3. **雙擊 `run.bat`**。結果顯示在畫面上，同時寫入 `result.txt`。想要圖表化的報告，把 `config.toml` 的 `html` 改成 `true`，就會另外產生 `report.html` 並自動開啟。
+
+## 設定介面 setup.bat
+
+不想手動改 `config.toml`，就雙擊 `setup.bat`（等同 `python sql_coverage_finder.py --setup`），會開啟全螢幕彩色介面：
+
+![設定介面](docs/tui_preview.png)
+
+| 按鍵 | 功能 |
+|---|---|
+| 上下鍵（或 `j` `k`）、數字 1～7 | 移動／直接跳到該項並修改 |
+| Enter | 修改選取的項目（資料夾、欄位進入清單；數字、副檔名、輸出資料夾輸入文字；HTML 切換開關） |
+| 左右鍵 | 「一組最多幾支」「顯示前幾組」加減 1；HTML 開關 |
+| `r` | 存檔並直接執行搜尋 |
+| `s` / `q` | 存檔 / 離開（有未存檔的修改會要求再按一次 `q` 確認） |
+
+資料夾、欄位清單裡：`a` 新增（Enter 加入一筆並繼續，Esc 完成；可直接貼上多行，欄位也可用逗號、頓號分隔，重複的自動略過）、Enter 編輯、`d` 刪除、`u` 復原、`c` 清空（按兩次確認）、Esc 返回。找不到的資料夾會標 `[!]`。
+
+**不想手打路徑：在資料夾清單按 `b`，用方向鍵瀏覽磁碟挑選。** Enter 進入子資料夾、Backspace 回上一層、空白鍵加入反白的資料夾（可連續加入多個，已加入的會標 `[已加入]`），Windows 按 `d` 切換磁碟機，Esc 完成。
+
+上圖由上到下：主畫面、資料夾清單、瀏覽資料夾（路徑與欄位皆為虛構的銀行範例）。
+
+- 只用標準函式庫（ANSI 色碼 + Windows 的 `msvcrt` / Unix 的 `termios`），Windows 10 以上的命令提示字元、PowerShell、Windows Terminal 都可以。畫面不使用框線字元，避免中文版終端機寬度錯位。
+- 不是互動式終端機（例如導向檔案、舊版環境）時，自動改用逐行輸入的文字選單，功能相同。
+- 存檔時會重寫整個 `config.toml`（保留標準註解，Windows 路徑自動用單引號）；你自己加在檔案裡的註解不會保留。
+- `setup.bat loan.toml` 可以編輯或新建其他設定檔。`run.bat` 找不到設定檔時也會自動開啟這個介面。
 
 ## 設定檔 config.toml
 
@@ -82,6 +108,7 @@ python sql_coverage_finder.py --config loan.toml --max-files 3 --html --open
 | `--output-dir` | 覆蓋 `output_dir` |
 | `--html` / `--no-html` | 覆蓋 `html` |
 | `--open` | 產生 `report.html` 後自動用瀏覽器開啟（`run.bat` 已內建；直接執行 python 時預設不開啟） |
+| `--setup` | 開啟互動式設定介面編輯設定檔（`setup.bat` 會用）；按 `r` 存檔後直接執行搜尋 |
 
 優先順序：**命令列 > 設定檔 > 預設值**。資料夾與欄位只能寫在設定檔裡，舊版的 `folders.txt`／`fields.txt` 已不再支援。
 
@@ -138,13 +165,14 @@ SQL Coverage Finder
 
 | 欄位 | 命中 | 不命中 |
 |---|---|---|
-| `ACCOUNT_NO` | `P.ACCOUNT_NO`、`policy_no`、`"ACCOUNT_NO"` | `ACCOUNT_NO_OLD`、`OLD_ACCOUNT_NO`、`帳戶ACCOUNT_NO` |
+| `ACCOUNT_NO` | `P.ACCOUNT_NO`、`account_no`、`"ACCOUNT_NO"` | `ACCOUNT_NO_OLD`、`OLD_ACCOUNT_NO`、`帳戶ACCOUNT_NO` |
 | `交易序號` | `A.交易序號`、`AS 交易序號,`、`[交易序號]`、`交易序號 = a.col` | `舊交易序號`、`交易序號_舊`、`交易序號2` |
 | `客戶ID` | `A.客戶ID`、`客戶id` | `客戶ID2` |
 
 - 註解和字串裡的欄位名稱也會命中（例如 `-- 交易序號`），這不代表該 SQL 真的輸出這個欄位。
 - 異體字與簡繁體不會自動對應：`台／臺`、`帳／賬`、`号／號` 視為不同字，欄位要寫得跟 SQL 裡一樣。
-- 支援 UTF-8、UTF-8 BOM、CP950（ANSI）、UTF-16 編碼。無法解碼的檔案列在「讀取失敗」，不會中斷整批。
+- 支援 UTF-8、UTF-8 BOM、CP950（ANSI）、UTF-16（有無 BOM 皆可）編碼。無法解碼的檔案列在「讀取失敗」，不會中斷整批。
+- 路徑照設定檔的寫法顯示：對應的網路磁碟機（例如 `U:`）不會被換成 `\\server\share` 的 UNC 路徑。
 
 ## 它是怎麼找的
 
@@ -213,11 +241,12 @@ sql-coverage-finder/
 ├── sql_coverage_finder.py   主程式（單一檔案、標準函式庫）
 ├── config.toml              設定檔（資料夾、欄位、參數都在這裡）
 ├── run.bat                  一鍵執行
+├── setup.bat                設定選單（不用手動編輯 config.toml）
 ├── run_test.bat             產生測試資料並驗證
 ├── README.md
 ├── SPEC_V2_prompt.md        完整規格
 ├── algorithm-analysis.md    演算法分析
-├── docs/                    README 用的截圖
+├── docs/                    README 用的截圖（含設定介面）
 └── test/
     ├── gen_test_data.py     測試資料產生器
     ├── verify_test.py       驗證腳本

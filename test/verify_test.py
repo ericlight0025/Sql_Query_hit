@@ -14,6 +14,7 @@
 import importlib.util
 import itertools
 import json
+import os
 import re
 import sys
 import time
@@ -68,7 +69,7 @@ bit = {f: 1 << i for i, f in enumerate(fields)}
 wrong = 0
 for f in good:
     expect = sum(bit[t] for t in f["targets"])
-    got = hits.get(str(Path(f["path"]).resolve()), 0)
+    got = hits.get(os.path.abspath(f["path"]), 0)
     if expect != got:
         wrong += 1
         if wrong <= 5:
