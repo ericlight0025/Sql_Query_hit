@@ -1,5 +1,16 @@
 # SQL Coverage Finder
 
+![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)
+![套件 只用標準函式庫](https://img.shields.io/badge/%E5%A5%97%E4%BB%B6-%E5%8F%AA%E7%94%A8%E6%A8%99%E6%BA%96%E5%87%BD%E5%BC%8F%E5%BA%AB-success)
+![演算法 集合覆蓋 + Bitmask](https://img.shields.io/badge/%E6%BC%94%E7%AE%97%E6%B3%95-%E9%9B%86%E5%90%88%E8%A6%86%E8%93%8B%20%2B%20Bitmask-8A2BE2)
+![設定 TOML（tomllib）](https://img.shields.io/badge/%E8%A8%AD%E5%AE%9A-TOML%EF%BC%88tomllib%EF%BC%89-9C4121)
+![報表 TXT | HTML](https://img.shields.io/badge/%E5%A0%B1%E8%A1%A8-TXT%20%7C%20HTML-orange)
+![Windows 10 | 11](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6?logo=windows&logoColor=white)
+![網路 完全離線](https://img.shields.io/badge/%E7%B6%B2%E8%B7%AF-%E5%AE%8C%E5%85%A8%E9%9B%A2%E7%B7%9A-lightgrey)
+![License MIT](https://img.shields.io/badge/License-MIT-yellow)
+
+**技術標籤：** `Python 3.11+` `標準函式庫（無 pip 依賴）` `集合覆蓋（Set Cover）` `Bitmask 精確最佳解` `tomllib` `終端互動介面（msvcrt／termios）` `HTML 報表（暗色主題）` `SQL／TXT 全文比對` `中英文欄位` `Windows` `離線` `MIT`
+
 **找出最少幾支 SQL／TXT 檔案，就能涵蓋你指定的全部欄位，並告訴你檔案在哪裡。**
 
 你手上有幾百、幾千支舊 SQL，主管要一張報表需要 10 個欄位，你不想一支一支打開找。
